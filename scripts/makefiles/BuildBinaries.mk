@@ -46,9 +46,9 @@ $(JAEGER_UI_DIR)/packages/jaeger-ui/build/index.html:
 rebuild-ui:
 	@echo "::group::rebuild-ui logs"
 	JAEGER_UI_DIR="$(JAEGER_UI_DIR)" bash ./scripts/build/rebuild-ui.sh
-	@echo "NOTE: This target only rebuilds the UI assets inside $(JAEGER_UI_DIR)/packages/jaeger-ui/build/."
-	@echo "NOTE: To make them usable from query-service run 'make build-ui'."
 	@echo "::endgroup::"
+	rm -f cmd/jaeger/internal/extension/jaegerquery/internal/ui/actual/index.html.gz
+	$(MAKE) build-ui JAEGER_UI_DIR="$(JAEGER_UI_DIR)"
 
 .PHONY: build-examples
 build-examples:
@@ -173,3 +173,18 @@ build-all-platforms:
 	  echo "Building binaries for $$platform"; \
 	  $(MAKE) build-binaries-$$platform; \
 	done
+
+# Build Jaeger using ocb (OpenTelemetry Collector Builder) with the Workspace
+# Overwrite pattern: ocb generates the sources, then we replace its vanilla
+# main.go with one that calls jaegercli.NewCommand so the binary keeps Jaeger's
+# subcommands and embedded all-in-one config. The main*.go files removed below
+# are ocb's main.go and its main_{others,windows}.go wrappers.
+.PHONY: build-ocb
+build-ocb: $(OCB)
+	@echo "Generating Jaeger sources with ocb"
+	$(OCB) --config cmd/jaeger/builder.yaml --skip-strict-versioning --skip-compilation
+	rm -f cmd/jaeger/_build/main*.go
+	cp cmd/jaeger/jaegercli/main.go.tmpl cmd/jaeger/_build/main.go
+	@echo "Compiling ocb-built Jaeger"
+	cd cmd/jaeger/_build && go mod tidy && $(GOBUILD_EXEC) $(BUILD_INFO) -o jaeger .
+	@echo "✅ ocb build successful: cmd/jaeger/_build/jaeger"

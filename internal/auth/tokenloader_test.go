@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -182,6 +183,23 @@ func TestNewTokenProvider_ReloadErrors_Deterministic(t *testing.T) {
 	assert.Equal(t, zapcore.WarnLevel, logEntry.Level, "Expected warning level log")
 }
 
+// TestNewTokenProvider_ReloadErrors_NilLogger verifies that a failed reload falls back
+// to the last good token when no logger is supplied, instead of panicking.
+func TestNewTokenProvider_ReloadErrors_NilLogger(t *testing.T) {
+	currentTime := time.Unix(0, 0)
+	timeFn := func() time.Time { return currentTime }
+	tokenFile := createTempTokenFile(t, "first-token\n")
+
+	tokenFn, err := TokenProviderWithTime(tokenFile, 10*time.Second, nil, timeFn)
+	require.NoError(t, err)
+	assert.Equal(t, "first-token", tokenFn())
+
+	require.NoError(t, os.Remove(tokenFile))
+	currentTime = currentTime.Add(10 * time.Second)
+
+	assert.Equal(t, "first-token", tokenFn(), "Should return last good token when reload fails and logger is nil")
+}
+
 // TestTokenProviderWithTime_DirectCall tests the time-injectable function directly
 func TestTokenProviderWithTime_DirectCall(t *testing.T) {
 	currentTime := time.Unix(0, 0)
@@ -274,6 +292,33 @@ func TestCachedFileTokenLoader_FilePermissions(t *testing.T) {
 	_, err = loader()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "permission denied")
+}
+
+// TestTokenProviderWithTime_ConcurrentCalls is a regression test for a data
+// race on the fallback token in the returned closure. It must be run with
+// -race to be meaningful; the token provider is invoked on every HTTP request
+// and can run concurrently across goroutines.
+func TestTokenProviderWithTime_ConcurrentCalls(t *testing.T) {
+	// Every call writes the fallback token from the returned closure, so many
+	// concurrent callers maximize the chance of catching an unsynchronized
+	// access. The reload interval is irrelevant here (the file never changes).
+	currentTime := time.Unix(0, 0)
+	timeFn := func() time.Time { return currentTime }
+	tokenFile := createTempTokenFile(t, "concurrent-token\n")
+	logger := zap.NewNop()
+
+	tokenFn, err := TokenProviderWithTime(tokenFile, 0, logger, timeFn)
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Go(func() {
+			for range 100 {
+				assert.Equal(t, "concurrent-token", tokenFn())
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestTokenProvider_Wrapper(t *testing.T) {

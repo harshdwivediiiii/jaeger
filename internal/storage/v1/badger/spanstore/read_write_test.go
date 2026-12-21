@@ -6,11 +6,11 @@ package spanstore_test
 import (
 	"context"
 	"fmt"
-	"log"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"runtime/pprof"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +26,7 @@ import (
 )
 
 func TestWriteReadBack(t *testing.T) {
+	t.Parallel()
 	runFactoryTest(t, func(_ testing.TB, sw spanstore.Writer, sr spanstore.Reader) {
 		tid := time.Now()
 		traces := 40
@@ -80,6 +81,7 @@ func TestWriteReadBack(t *testing.T) {
 }
 
 func TestValidation(t *testing.T) {
+	t.Parallel()
 	runFactoryTest(t, func(_ testing.TB, _ spanstore.Writer, sr spanstore.Reader) {
 		tid := time.Now()
 		params := &spanstore.TraceQueryParameters{
@@ -119,6 +121,7 @@ func TestValidation(t *testing.T) {
 }
 
 func TestIndexSeeks(t *testing.T) {
+	t.Parallel()
 	runFactoryTest(t, func(_ testing.TB, sw spanstore.Writer, sr spanstore.Reader) {
 		startT := time.Now()
 		traces := 60
@@ -279,6 +282,7 @@ func TestIndexSeeks(t *testing.T) {
 }
 
 func TestFindNothing(t *testing.T) {
+	t.Parallel()
 	runFactoryTest(t, func(_ testing.TB, _ spanstore.Writer, sr spanstore.Reader) {
 		startT := time.Now()
 		params := &spanstore.TraceQueryParameters{
@@ -298,6 +302,7 @@ func TestFindNothing(t *testing.T) {
 }
 
 func TestWriteDuplicates(t *testing.T) {
+	t.Parallel()
 	runFactoryTest(t, func(_ testing.TB, sw spanstore.Writer, _ spanstore.Reader) {
 		tid := time.Now()
 		times := 40
@@ -324,7 +329,35 @@ func TestWriteDuplicates(t *testing.T) {
 	})
 }
 
+func TestFailedWriteDoesNotCacheNames(t *testing.T) {
+	t.Parallel()
+	runFactoryTest(t, func(_ testing.TB, sw spanstore.Writer, sr spanstore.Reader) {
+		s := model.Span{
+			TraceID:       model.TraceID{Low: 1, High: 1},
+			SpanID:        model.SpanID(1),
+			OperationName: "operation",
+			Process:       &model.Process{ServiceName: "service"},
+			StartTime:     time.Now(),
+			Duration:      time.Millisecond,
+			// The tag value goes into an index key, and Badger rejects keys
+			// longer than 65000 bytes, so the write fails.
+			Tags: []model.KeyValue{{Key: "key", VType: model.StringType, VStr: strings.Repeat("x", 70000)}},
+		}
+		err := sw.WriteSpan(context.Background(), &s)
+		require.ErrorContains(t, err, "exceeded 65000 limit")
+
+		services, err := sr.GetServices(context.Background())
+		require.NoError(t, err)
+		assert.Empty(t, services)
+
+		operations, err := sr.GetOperations(context.Background(), tracestore.OperationQueryParams{ServiceName: "service"})
+		require.NoError(t, err)
+		assert.Empty(t, operations)
+	})
+}
+
 func TestMenuSeeks(t *testing.T) {
+	t.Parallel()
 	runFactoryTest(t, func(_ testing.TB, sw spanstore.Writer, sr spanstore.Reader) {
 		tid := time.Now()
 		traces := 40
@@ -365,6 +398,7 @@ func TestMenuSeeks(t *testing.T) {
 }
 
 func TestPersist(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	p := func(t *testing.T, dir string, test func(t *testing.T, sw spanstore.Writer, sr spanstore.Reader)) {
@@ -473,10 +507,10 @@ func BenchmarkWrites(b *testing.B) {
 
 		f, err := os.Create("writes.out")
 		if err != nil {
-			log.Fatal("could not create CPU profile: ", err)
+			b.Fatal("could not create CPU profile: ", err)
 		}
 		if err := pprof.StartCPUProfile(f); err != nil {
-			log.Fatal("could not start CPU profile: ", err)
+			b.Fatal("could not start CPU profile: ", err)
 		}
 		defer pprof.StopCPUProfile()
 
@@ -530,10 +564,10 @@ func makeReadBenchmark(b *testing.B, _ time.Time, params *spanstore.TraceQueryPa
 
 		f, err := os.Create(outputFile)
 		if err != nil {
-			log.Fatal("could not create CPU profile: ", err)
+			b.Fatal("could not create CPU profile: ", err)
 		}
 		if err := pprof.StartCPUProfile(f); err != nil {
-			log.Fatal("could not start CPU profile: ", err)
+			b.Fatal("could not start CPU profile: ", err)
 		}
 		defer pprof.StopCPUProfile()
 
@@ -607,6 +641,7 @@ func runLargeFactoryTest(tb testing.TB, test func(tb testing.TB, sw spanstore.Wr
 
 // TestRandomTraceID from issue #1808
 func TestRandomTraceID(t *testing.T) {
+	t.Parallel()
 	runFactoryTest(t, func(_ testing.TB, sw spanstore.Writer, sr spanstore.Reader) {
 		s1 := model.Span{
 			TraceID: model.TraceID{

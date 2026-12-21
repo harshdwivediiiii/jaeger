@@ -5,7 +5,6 @@ package dbmodel
 
 import (
 	"encoding/base64"
-	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -69,22 +68,22 @@ func convertScope(sr *SpanRow, spanForWarnings ptrace.Span) pcommon.Instrumentat
 func convertSpan(sr *SpanRow) (ptrace.Span, error) {
 	span := ptrace.NewSpan()
 	span.SetStartTimestamp(pcommon.NewTimestampFromTime(sr.StartTime))
-	traceId, err := hex.DecodeString(sr.TraceID)
+	traceId, err := jptrace.TraceIDFromString(sr.TraceID)
 	if err != nil {
 		return span, fmt.Errorf("failed to decode trace ID: %w", err)
 	}
-	span.SetTraceID(pcommon.TraceID(traceId))
-	spanId, err := hex.DecodeString(sr.ID)
+	span.SetTraceID(traceId)
+	spanId, err := jptrace.SpanIDFromString(sr.ID)
 	if err != nil {
 		return span, fmt.Errorf("failed to decode span ID: %w", err)
 	}
-	span.SetSpanID(pcommon.SpanID(spanId))
-	parentSpanId, err := hex.DecodeString(sr.ParentSpanID)
-	if err != nil {
-		return span, fmt.Errorf("failed to decode parent span ID: %w", err)
-	}
-	if len(parentSpanId) != 0 {
-		span.SetParentSpanID(pcommon.SpanID(parentSpanId))
+	span.SetSpanID(spanId)
+	if sr.ParentSpanID != "" {
+		parentSpanId, err := jptrace.SpanIDFromString(sr.ParentSpanID)
+		if err != nil {
+			return span, fmt.Errorf("failed to decode parent span ID: %w", err)
+		}
+		span.SetParentSpanID(parentSpanId)
 	}
 	span.TraceState().FromRaw(sr.TraceState)
 	span.SetName(sr.Name)
@@ -108,18 +107,18 @@ func convertSpan(sr *SpanRow) (ptrace.Span, error) {
 
 	for i, l := range sr.LinkTraceIDs {
 		link := span.Links().AppendEmpty()
-		traceID, err := hex.DecodeString(l)
+		traceID, err := jptrace.TraceIDFromString(l)
 		if err != nil {
 			jptrace.AddWarnings(span, fmt.Sprintf("failed to decode link trace ID: %v", err))
 			continue
 		}
-		link.SetTraceID(pcommon.TraceID(traceID))
-		spanID, err := hex.DecodeString(sr.LinkSpanIDs[i])
+		link.SetTraceID(traceID)
+		spanID, err := jptrace.SpanIDFromString(sr.LinkSpanIDs[i])
 		if err != nil {
 			jptrace.AddWarnings(span, fmt.Sprintf("failed to decode link span ID: %v", err))
 			continue
 		}
-		link.SetSpanID(pcommon.SpanID(spanID))
+		link.SetSpanID(spanID)
 		link.TraceState().FromRaw(sr.LinkTraceStates[i])
 
 		putAttributes2D(link.Attributes(), &sr.LinkAttributes, i, span)
@@ -171,16 +170,16 @@ func putAttributes(
 	}
 	for i := 0; i < len(storedAttrs.ComplexKeys); i++ {
 		switch {
-		case strings.HasPrefix(storedAttrs.ComplexKeys[i], "@bytes@"):
+		case strings.HasPrefix(storedAttrs.ComplexKeys[i], ComplexKeyPrefix(pcommon.ValueTypeBytes)):
 			decoded, err := base64.StdEncoding.DecodeString(storedAttrs.ComplexValues[i])
 			if err != nil {
 				jptrace.AddWarnings(spanForWarnings, fmt.Sprintf("failed to decode bytes attribute %q: %s", storedAttrs.ComplexKeys[i], err.Error()))
 				continue
 			}
-			k := strings.TrimPrefix(storedAttrs.ComplexKeys[i], "@bytes@")
+			k := strings.TrimPrefix(storedAttrs.ComplexKeys[i], ComplexKeyPrefix(pcommon.ValueTypeBytes))
 			attrs.PutEmptyBytes(k).FromRaw(decoded)
-		case strings.HasPrefix(storedAttrs.ComplexKeys[i], "@slice@"):
-			k := strings.TrimPrefix(storedAttrs.ComplexKeys[i], "@slice@")
+		case strings.HasPrefix(storedAttrs.ComplexKeys[i], ComplexKeyPrefix(pcommon.ValueTypeSlice)):
+			k := strings.TrimPrefix(storedAttrs.ComplexKeys[i], ComplexKeyPrefix(pcommon.ValueTypeSlice))
 			m := &xpdata.JSONUnmarshaler{}
 			val, err := m.UnmarshalValue([]byte(storedAttrs.ComplexValues[i]))
 			if err != nil {
@@ -194,9 +193,20 @@ func putAttributes(
 				)
 				continue
 			}
+			if val.Type() != pcommon.ValueTypeSlice {
+				jptrace.AddWarnings(
+					spanForWarnings,
+					fmt.Sprintf(
+						"unexpected value type %s for slice attribute %q",
+						val.Type(),
+						storedAttrs.ComplexKeys[i],
+					),
+				)
+				continue
+			}
 			attrs.PutEmptySlice(k).FromRaw(val.Slice().AsRaw())
-		case strings.HasPrefix(storedAttrs.ComplexKeys[i], "@map@"):
-			k := strings.TrimPrefix(storedAttrs.ComplexKeys[i], "@map@")
+		case strings.HasPrefix(storedAttrs.ComplexKeys[i], ComplexKeyPrefix(pcommon.ValueTypeMap)):
+			k := strings.TrimPrefix(storedAttrs.ComplexKeys[i], ComplexKeyPrefix(pcommon.ValueTypeMap))
 			m := &xpdata.JSONUnmarshaler{}
 			val, err := m.UnmarshalValue([]byte(storedAttrs.ComplexValues[i]))
 			if err != nil {
@@ -206,6 +216,17 @@ func putAttributes(
 						"failed to unmarshal map attribute %q: %s",
 						storedAttrs.ComplexKeys[i],
 						err.Error(),
+					),
+				)
+				continue
+			}
+			if val.Type() != pcommon.ValueTypeMap {
+				jptrace.AddWarnings(
+					spanForWarnings,
+					fmt.Sprintf(
+						"unexpected value type %s for map attribute %q",
+						val.Type(),
+						storedAttrs.ComplexKeys[i],
 					),
 				)
 				continue

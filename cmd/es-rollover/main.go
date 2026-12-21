@@ -4,8 +4,11 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -16,7 +19,7 @@ import (
 	"github.com/jaegertracing/jaeger/cmd/es-rollover/app/lookback"
 	"github.com/jaegertracing/jaeger/cmd/es-rollover/app/rollover"
 	"github.com/jaegertracing/jaeger/internal/config"
-	"github.com/jaegertracing/jaeger/internal/storage/elasticsearch/client"
+	"github.com/jaegertracing/jaeger/internal/storage/elasticsearch/esclient"
 )
 
 func main() {
@@ -37,28 +40,27 @@ func main() {
 		Long:         "creates indices and aliases",
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
-		RunE: func(_ *cobra.Command, args []string) error {
-			return app.ExecuteAction(app.ActionExecuteOptions{
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return app.ExecuteAction(cmd.Context(), app.ActionExecuteOptions{
 				Args:   args,
 				Viper:  v,
 				Logger: logger,
-			}, func(c client.Client, cfg app.Config) app.Action {
+			}, func(c *esclient.Client, cfg app.Config) app.Action {
 				initCfg.Config = cfg
 				initCfg.InitFromViper(v)
-				indicesClient := &client.IndicesClient{
+				indicesClient := &esclient.IndicesClient{
 					Client:               c,
 					MasterTimeoutSeconds: initCfg.Timeout,
+					Indices:              initCfg.Indices,
+					UseILM:               initCfg.UseILM,
+					ILMPolicyName:        initCfg.ILMPolicyName,
 				}
-				clusterClient := &client.ClusterClient{
-					Client: c,
-				}
-				ilmClient := &client.ILMClient{
+				ilmClient := &esclient.ILMClient{
 					Client: c,
 					Logger: logger,
 				}
 				return &initialize.Action{
 					IndicesClient: indicesClient,
-					ClusterClient: clusterClient,
 					ILMClient:     ilmClient,
 					Config:        *initCfg,
 				}
@@ -74,16 +76,16 @@ func main() {
 		Short: "rollover to new write index",
 		Long:  "rollover to new write index",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			rolloverCfg.InitFromViper(v)
-			return app.ExecuteAction(app.ActionExecuteOptions{
+			return app.ExecuteAction(cmd.Context(), app.ActionExecuteOptions{
 				Args:   args,
 				Viper:  v,
 				Logger: logger,
-			}, func(c client.Client, cfg app.Config) app.Action {
+			}, func(c *esclient.Client, cfg app.Config) app.Action {
 				rolloverCfg.Config = cfg
 				rolloverCfg.InitFromViper(v)
-				indicesClient := &client.IndicesClient{
+				indicesClient := &esclient.IndicesClient{
 					Client:               c,
 					MasterTimeoutSeconds: rolloverCfg.Timeout,
 				}
@@ -102,16 +104,16 @@ func main() {
 		Short: "removes old indices from read alias",
 		Long:  "removes old indices from read alias",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			lookbackCfg.InitFromViper(v)
-			return app.ExecuteAction(app.ActionExecuteOptions{
+			return app.ExecuteAction(cmd.Context(), app.ActionExecuteOptions{
 				Args:   args,
 				Viper:  v,
 				Logger: logger,
-			}, func(c client.Client, cfg app.Config) app.Action {
+			}, func(c *esclient.Client, cfg app.Config) app.Action {
 				lookbackCfg.Config = cfg
 				lookbackCfg.InitFromViper(v)
-				indicesClient := &client.IndicesClient{
+				indicesClient := &esclient.IndicesClient{
 					Client:               c,
 					MasterTimeoutSeconds: lookbackCfg.Timeout,
 				}
@@ -129,7 +131,9 @@ func main() {
 	addSubCommand(v, rootCmd, rolloverCommand, rolloverCfg.AddFlags)
 	addSubCommand(v, rootCmd, lookbackCommand, lookbackCfg.AddFlags)
 
-	if err := rootCmd.Execute(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := rootCmd.ExecuteContext(ctx); err != nil {
 		os.Exit(1)
 	}
 }

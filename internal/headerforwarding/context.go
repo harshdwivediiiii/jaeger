@@ -9,10 +9,13 @@ type contextKeyType int
 
 const contextKey = contextKeyType(iota)
 
-// CapturedHeader pairs a runtime value with the config entry that described it.
+// CapturedHeader pairs the values of a header on one request with the config entry
+// that described it. In-process consumers retrieve it via CapturedFromContext to read
+// the values together with the configured Role and names.
 type CapturedHeader struct {
 	Header *ForwardedHeader
-	Value  string
+	// Values holds the captured values in the order received.
+	Values []string
 }
 
 // ContextWithCaptured stores captured header pairs in the context.

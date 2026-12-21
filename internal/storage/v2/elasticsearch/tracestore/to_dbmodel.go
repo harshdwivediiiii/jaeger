@@ -8,7 +8,9 @@ package tracestore
 
 import (
 	"encoding/hex"
+	"math"
 
+	"go.opentelemetry.io/collector/featuregate"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
@@ -23,12 +25,22 @@ const (
 	statusError      = "ERROR"
 	statusOk         = "OK"
 	tagW3CTraceState = "w3c.tracestate"
-	tagHTTPStatusMsg = "http.status_message"
 	tagError         = "error"
 )
 
-// ToDBModel translates internal trace data into the DB Spans.
-// Returns slice of translated DB Spans and error if translation failed.
+var _ = featuregate.GlobalRegistry().MustRegister(
+	"jaeger.es.omitParentSpanIDReference",
+	featuregate.StageStable,
+	featuregate.WithRegisterFromVersion("v2.20.0"),
+	featuregate.WithRegisterToVersion("v2.26.0"),
+	featuregate.WithRegisterDescription(
+		"The Elasticsearch/OpenSearch write path does not encode the parent span ID as a "+
+			"synthetic CHILD_OF reference; the parent is written only to the dedicated "+
+			"parentSpanID field.",
+	),
+)
+
+// ToDBModel translates internal trace data into a slice of DB Spans.
 func ToDBModel(td ptrace.Traces) []dbmodel.Span {
 	resourceSpans := td.ResourceSpans()
 
@@ -105,6 +117,8 @@ func attributeToDbTag(key string, attr pcommon.Value) dbmodel.KeyValue {
 		tag = dbmodel.KeyValue{Key: key, Value: hex.EncodeToString(attr.Bytes().AsRaw())}
 	case pcommon.ValueTypeMap, pcommon.ValueTypeSlice:
 		tag = dbmodel.KeyValue{Key: key, Value: attr.AsString()}
+	case pcommon.ValueTypeDouble:
+		tag = dbmodel.KeyValue{Key: key, Value: doubleToDbValue(attr.Double())}
 	default:
 		tag = dbmodel.KeyValue{Key: key, Value: attr.AsRaw()}
 	}
@@ -123,15 +137,31 @@ func attributeToDbTag(key string, attr pcommon.Value) dbmodel.KeyValue {
 	return tag
 }
 
+// doubleToDbValue returns a finite double unchanged. NaN and the infinities
+// become the OTLP/JSON tokens "NaN", "Infinity", and "-Infinity", because
+// encoding/json rejects the bare floats and would drop the whole span. The
+// tag keeps Float64Type, and FromDBModel parses the token back into a double.
+func doubleToDbValue(f float64) any {
+	switch {
+	case math.IsNaN(f):
+		return "NaN"
+	case math.IsInf(f, 1):
+		return "Infinity"
+	case math.IsInf(f, -1):
+		return "-Infinity"
+	default:
+		return f
+	}
+}
+
 func spanToDbSpan(span ptrace.Span, libraryTags pcommon.InstrumentationScope, process dbmodel.Process) dbmodel.Span {
-	traceID := dbmodel.TraceID(span.TraceID().String())
-	parentSpanID := dbmodel.SpanID(span.ParentSpanID().String())
 	startTime := span.StartTimestamp().AsTime()
 	return dbmodel.Span{
-		TraceID:         traceID,
+		TraceID:         dbmodel.TraceID(span.TraceID().String()),
 		SpanID:          dbmodel.SpanID(span.SpanID().String()),
+		ParentSpanID:    dbmodel.SpanID(span.ParentSpanID().String()),
 		OperationName:   span.Name(),
-		References:      linksToDbSpanRefs(span.Links(), parentSpanID, traceID),
+		References:      linksToDbSpanRefs(span.Links()),
 		StartTime:       model.TimeAsEpochMicroseconds(startTime),
 		StartTimeMillis: model.TimeAsEpochMicroseconds(startTime) / 1000,
 		Duration:        model.DurationAsMicroseconds(span.EndTimestamp().AsTime().Sub(startTime)),
@@ -194,44 +224,20 @@ func getDbSpanTags(span ptrace.Span, scope pcommon.InstrumentationScope) []dbmod
 	return tags
 }
 
-// linksToDbSpanRefs constructs jaeger span references based on parent span ID and span links.
-// The parent span ID is used to add a CHILD_OF reference, _unless_ it is referenced from one of the links.
-func linksToDbSpanRefs(links ptrace.SpanLinkSlice, parentSpanID dbmodel.SpanID, traceID dbmodel.TraceID) []dbmodel.Reference {
-	refsCount := links.Len()
-	if parentSpanID != "" {
-		refsCount++
-	}
-
-	if refsCount == 0 {
+// linksToDbSpanRefs converts span links into jaeger span references. It adds no reference
+// for the parent span ID, which is stored in the parentSpanID field of the span.
+func linksToDbSpanRefs(links ptrace.SpanLinkSlice) []dbmodel.Reference {
+	if links.Len() == 0 {
 		return nil
 	}
 
-	refs := make([]dbmodel.Reference, 0, refsCount)
-
-	// Put parent span ID at the first place because usually backends look for it
-	// as the first CHILD_OF item in the model.SpanRef slice.
-	if parentSpanID != "" {
-		refs = append(refs, dbmodel.Reference{
-			TraceID: traceID,
-			SpanID:  parentSpanID,
-			RefType: dbmodel.ChildOf,
-		})
-	}
-
+	refs := make([]dbmodel.Reference, 0, links.Len())
 	for i := 0; i < links.Len(); i++ {
 		link := links.At(i)
-		linkTraceID := dbmodel.TraceID(link.TraceID().String())
-		linkSpanID := dbmodel.SpanID(link.SpanID().String())
-		linkRefType := refTypeFromLink(link)
-		if parentSpanID != "" && linkTraceID == traceID && linkSpanID == parentSpanID {
-			// We already added a reference to this span, but maybe with the wrong type, so override.
-			refs[0].RefType = linkRefType
-			continue
-		}
 		refs = append(refs, dbmodel.Reference{
-			TraceID: linkTraceID,
-			SpanID:  linkSpanID,
-			RefType: linkRefType,
+			TraceID: dbmodel.TraceID(link.TraceID().String()),
+			SpanID:  dbmodel.SpanID(link.SpanID().String()),
+			RefType: refTypeFromLink(link),
 		})
 	}
 

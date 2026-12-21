@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"testing"
 
@@ -175,7 +176,7 @@ func TestLinksToDbSpanRefs(t *testing.T) {
 			description:     "Links without reference type should default to FollowsFrom",
 		},
 		{
-			name: "parent reference with follows from link",
+			name: "follows from link to the parent span",
 			setupSpan: func() ptrace.Span {
 				traces := ptrace.NewTraces()
 				resourceSpans := traces.ResourceSpans().AppendEmpty()
@@ -194,7 +195,7 @@ func TestLinksToDbSpanRefs(t *testing.T) {
 			},
 			expectedRefs:    1,
 			expectedRefType: dbmodel.FollowsFrom,
-			description:     "Parent reference should be overridden by link with follows-from type",
+			description:     "A link to the parent span is written once, with the type of the link",
 		},
 		{
 			name: "empty span no links",
@@ -393,6 +394,21 @@ func TestAttributeConversion(t *testing.T) {
 					Type:  dbmodel.StringType,
 					Value: "service-name",
 				},
+			},
+		},
+		{
+			name: "non-finite double attributes",
+			setupAttr: func() pcommon.Map {
+				attributes := pcommon.NewMap()
+				attributes.PutDouble("nan", math.NaN())
+				attributes.PutDouble("pos-inf", math.Inf(1))
+				attributes.PutDouble("neg-inf", math.Inf(-1))
+				return attributes
+			},
+			expected: []dbmodel.KeyValue{
+				{Key: "nan", Type: dbmodel.Float64Type, Value: "NaN"},
+				{Key: "pos-inf", Type: dbmodel.Float64Type, Value: "Infinity"},
+				{Key: "neg-inf", Type: dbmodel.Float64Type, Value: "-Infinity"},
 			},
 		},
 		{
@@ -720,6 +736,21 @@ func TestToDbModel_Fixtures(t *testing.T) {
 	spans := ToDBModel(td)
 	assert.Len(t, spans, 1)
 	testSpans(t, spansStr, spans[0])
+}
+
+func TestSpanToDbSpan_OmitsParentSpanIDReference(t *testing.T) {
+	const parentHex = dbmodel.SpanID("0102030405060708")
+	td := ptrace.NewTraces()
+	span := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	span.SetParentSpanID(pcommon.SpanID([8]byte{1, 2, 3, 4, 5, 6, 7, 8}))
+	link := span.Links().AppendEmpty()
+	link.SetTraceID(pcommon.TraceID([16]byte{9}))
+	link.SetSpanID(pcommon.SpanID([8]byte{9}))
+
+	dbSpan := ToDBModel(td)[0]
+	require.Len(t, dbSpan.References, 1)
+	assert.NotEqual(t, parentHex, dbSpan.References[0].SpanID, "the only reference is the link, not the parent")
+	assert.Equal(t, parentHex, dbSpan.ParentSpanID, "parent span ID is written to its own field")
 }
 
 func BenchmarkInternalTracesToDbSpans(b *testing.B) {

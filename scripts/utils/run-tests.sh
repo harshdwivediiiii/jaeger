@@ -10,6 +10,11 @@ REPO_ROOT="$UTILS_DIR/../.."
 # Define list of test files explicitly here , to be dynamic to the location of the test file
 TEST_FILES=(
     "$UTILS_DIR/compute-tags.test.sh"
+    "$UTILS_DIR/retry.test.sh"
+    "$REPO_ROOT/scripts/release/release.test.sh"
+    "$REPO_ROOT/scripts/release/verify-published.test.sh"
+    "$REPO_ROOT/scripts/ai-sidecar/goose/goose-without-extensions.test.sh"
+    "$REPO_ROOT/examples/hotrod/kubernetes/deploy.test.sh"
     "$REPO_ROOT/internal/storage/v1/cassandra/schema/create.test.sh"
 )
 
@@ -36,6 +41,7 @@ main() {
         echo "Error: shunit2 not found at ${SHUNIT2}/shunit2"
         exit 1
     fi
+
     local failed=0
     local total=0
     local passed=0

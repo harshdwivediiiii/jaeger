@@ -12,7 +12,7 @@ import (
 
 type (
 	// MetricsReader represents a "disabled" metricstore.Reader implementation where
-	// the METRICS_STORAGE_TYPE has not been set.
+	// no metrics backend is configured.
 	MetricsReader struct{}
 
 	// errMetricsQueryDisabledError is the error returned by disabledMetricsQueryService.
@@ -23,7 +23,7 @@ type (
 var ErrDisabled = &errMetricsQueryDisabledError{}
 
 func (*errMetricsQueryDisabledError) Error() string {
-	return "metrics querying is currently disabled"
+	return "trace metrics are currently disabled - no metrics backend configured"
 }
 
 // NewMetricsReader returns a new Disabled MetricsReader.
@@ -43,5 +43,11 @@ func (*MetricsReader) GetCallRates(context.Context, *metricstore.CallRateQueryPa
 
 // GetErrorRates gets the error rate metrics for the given set of error rate query parameters.
 func (*MetricsReader) GetErrorRates(context.Context, *metricstore.ErrorRateQueryParameters) (*metrics.MetricFamily, error) {
+	return nil, ErrDisabled
+}
+
+// GetDimensions returns the configured filterable dimensions. For the disabled
+// reader this is always nil with ErrDisabled, mirroring the other endpoints.
+func (*MetricsReader) GetDimensions(context.Context) ([]metricstore.Dimension, error) {
 	return nil, ErrDisabled
 }

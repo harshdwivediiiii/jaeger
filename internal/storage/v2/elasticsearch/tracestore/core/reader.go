@@ -10,36 +10,33 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
+	"iter"
+	"strconv"
 	"time"
 
-	"github.com/olivere/elastic/v7"
-	"go.opentelemetry.io/collector/featuregate"
-	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
 	"github.com/jaegertracing/jaeger-idl/model/v1"
-	es "github.com/jaegertracing/jaeger/internal/storage/elasticsearch"
-	cfg "github.com/jaegertracing/jaeger/internal/storage/elasticsearch/config"
+	"github.com/jaegertracing/jaeger/internal/storage/elasticsearch/esclient"
 	"github.com/jaegertracing/jaeger/internal/storage/elasticsearch/indices"
 	esquery "github.com/jaegertracing/jaeger/internal/storage/elasticsearch/query"
 	"github.com/jaegertracing/jaeger/internal/storage/v2/elasticsearch/tracestore/core/dbmodel"
 )
 
 const (
-	spanIndexBaseName    = "jaeger-span-"
-	serviceIndexBaseName = "jaeger-service-"
 	traceIDAggregation   = "traceIDs"
 	indexPrefixSeparator = "-"
 
 	traceIDField           = "traceID"
+	spanIDField            = "spanID"
 	durationField          = "duration"
 	startTimeField         = "startTime"
 	startTimeMillisField   = "startTimeMillis"
 	serviceNameField       = "process.serviceName"
 	operationNameField     = "operationName"
+	parentSpanIDField      = "parentSpanID"
 	objectTagsField        = "tag"
 	objectProcessTagsField = "process.tag"
 	nestedTagsField        = "tags"
@@ -47,16 +44,17 @@ const (
 	nestedLogFieldsField   = "logs.fields"
 	tagKeyField            = "key"
 	tagValueField          = "value"
+	// numberSubField is the sub-field the typed-attribute mapping indexes a numeric
+	// attribute value in, beside the keyword the same value is indexed as (RFC 0015).
+	numberSubField = "number"
+	errorTag       = "error"
 
 	defaultSearchDepth = 100
 
-	dawnOfTimeSpanAge = time.Hour * 24 * 365 * 50
+	DawnOfTimeSpanAge = time.Hour * 24 * 365 * 50
 )
 
 var (
-	// ErrServiceNameNotSet occurs when attempting to query with an empty service name
-	ErrServiceNameNotSet = errors.New("service Name must be set")
-
 	// ErrStartTimeMinGreaterThanMax occurs when start time min is above start time max
 	ErrStartTimeMinGreaterThanMax = errors.New("start Time Minimum is above Maximum")
 
@@ -72,43 +70,64 @@ var (
 	// ErrUnableToFindTraceIDAggregation occurs when an aggregation query for TraceIDs fail.
 	ErrUnableToFindTraceIDAggregation = errors.New("could not find aggregation of traceIDs")
 
-	defaultMaxDuration = model.DurationAsMicroseconds(time.Hour * 24)
-
 	objectTagFieldList = []string{objectTagsField, objectProcessTagsField}
 
 	nestedTagFieldList = []string{nestedTagsField, nestedProcessTagsField, nestedLogFieldsField}
 
 	_ Reader = (*SpanReader)(nil) // check API conformance
-
-	disableLegacyIDs *featuregate.Gate
 )
 
-func init() {
-	disableLegacyIDs = featuregate.GlobalRegistry().MustRegister(
-		"jaeger.es.disableLegacyId",
-		featuregate.StageStable, // enabled by default and cannot be disabled
-		featuregate.WithRegisterFromVersion("v2.5.0"),
-		featuregate.WithRegisterToVersion("v2.8.0"),
-		featuregate.WithRegisterDescription("Legacy trace ids are the ids that used to be rendered with leading 0s omitted. Setting this gate to false will force the reader to search for the spans with trace ids having leading zeroes"),
-		featuregate.WithRegisterReferenceURL("https://github.com/jaegertracing/jaeger/issues/1578"),
-	)
-}
+// Time-range design (referenced as "timeRangeDesign" in comments below):
+//
+// There are two read operations with different time-range semantics:
+//
+//  1. FindTraceIDs: the user always supplies [StartTimeMin, StartTimeMax]. No adjustment needed.
+//
+//  2. GetTraces (by trace ID): the caller may supply a start time and an end time with each
+//     trace ID, and it may name one trace ID several times, each time with another time range.
+//     A start time that is not set stands for now-maxSpanAge, and an end time that is not set
+//     stands for now, so a lookup with a zero time range uses [now-maxSpanAge, now].
+//     - Periodic indices: maxSpanAge should match data retention (e.g., 7d). ReadTargets generates
+//       only existing indices within that window.
+//     - Alias indices: a single alias covers all data. The factory overrides maxSpanAge to
+//       DawnOfTimeSpanAge (50 years) so the time-range filter doesn't exclude old traces.
+//
+// multiRead loads the traces for GetTraces and for FindTraces. For FindTraces every trace has
+// one time range, the user's search window. For GetTraces the caller may list the same trace
+// ID more than once, each entry with its own time range. The trace then has all of those time
+// ranges, and multiRead loads a span that starts in any of them.
+//
+// multiRead widens every time range by maxTraceDuration on both sides, because a trace may
+// extend beyond the range that the caller knows: the search window of FindTraces has to hold
+// only one matching span of the trace. The index list of a trace covers the time from the
+// earliest start to the latest end of its widened time ranges.
+//
+// multiRead always adds the widened time ranges to the ES query as a filter for shard pruning
+// (helps ES skip irrelevant shards). This is harmless for periodic indices and essential for
+// aliases.
+//
+// TODO: future improvement:
+//   - With data streams, store a materialized view of (traceID, minStartTime, maxEndTime) to
+//     enable precise time-range scoping for GetTraces (similar to ClickHouse approach).
 
 // SpanReader can query for and load traces from ElasticSearch
 type SpanReader struct {
-	client func() es.Client
-	// The age of the oldest service/operation we will look for. Because indices in ElasticSearch are by day,
-	// this will be rounded down to UTC 00:00 of that day.
-	maxSpanAge              time.Duration
+	searcher esclient.Searcher
+	// numericAttributes says the span indices map attribute values as numbers beside the
+	// keyword, which is what an ordering predicate on an attribute ranges over (RFC 0015).
+	numericAttributes bool
+	// maxSpanAge is how far back (in terms of timestamped indices)
+	// we look when loading trace by ID without a start time.
+	maxSpanAge time.Duration
+	// servicesMaxLookback bounds GetServices/GetOperations independently from maxSpanAge,
+	// which may be widened to DawnOfTimeSpanAge for trace reads through an alias or data stream.
+	servicesMaxLookback     time.Duration
+	maxTraceDuration        time.Duration
 	serviceOperationStorage *ServiceOperationStorage
-	spanIndexPrefix         string
-	serviceIndexPrefix      string
-	spanIndex               cfg.IndexOptions
-	serviceIndex            cfg.IndexOptions
-	timeRangeIndices        indices.TimeRangeIndexFn
-	sourceFn                sourceFn
+	spanRotation            indices.Rotation
+	serviceRotation         indices.Rotation
 	maxDocCount             int
-	useReadWriteAliases     bool
+	spanSearchTieBreakByID  bool
 	logger                  *zap.Logger
 	tracer                  trace.Tracer
 	dotReplacer             dbmodel.DotReplacer
@@ -116,90 +135,121 @@ type SpanReader struct {
 
 // SpanReaderParams holds constructor params for NewSpanReader
 type SpanReaderParams struct {
-	Client              func() es.Client
-	MaxSpanAge          time.Duration
+	// Searcher is the esclient data-plane search client backing every read path:
+	// service/operation reads, trace-ID and trace lookups, and native summaries.
+	Searcher esclient.Searcher
+	// NumericAttributes is indices.spans.numeric_attributes: whether the span indices carry
+	// the numeric sub-field an ordering predicate on an attribute ranges over.
+	NumericAttributes bool
+	MaxSpanAge        time.Duration
+	// ServicesMaxLookback bounds GetServices/GetOperations.
+	ServicesMaxLookback time.Duration
+	MaxTraceDuration    time.Duration
 	MaxDocCount         int
-	IndexPrefix         cfg.IndexPrefix
-	SpanIndex           cfg.IndexOptions
-	ServiceIndex        cfg.IndexOptions
-	TagDotReplacement   string
-	ReadAliasSuffix     string
-	UseReadWriteAliases bool
-	RemoteReadClusters  []string
-	SpanReadAlias       string
-	ServiceReadAlias    string
-	Logger              *zap.Logger
-	Tracer              trace.Tracer
+	// SpanSearchTieBreakByID sorts a span search on _id after the ordering terms; see the
+	// configuration field of the same name.
+	SpanSearchTieBreakByID bool
+	TagDotReplacement      string
+	Logger                 *zap.Logger
+	Tracer                 trace.Tracer
+	SpanRotation           indices.Rotation
+	ServiceRotation        indices.Rotation
 }
 
 // NewSpanReader returns a new SpanReader with a metrics.
 func NewSpanReader(p SpanReaderParams) *SpanReader {
-	spanIndexPrefix := p.SpanReadAlias
-	serviceIndexPrefix := p.ServiceReadAlias
-
-	if spanIndexPrefix == "" {
-		spanIndexPrefix = p.IndexPrefix.Apply(spanIndexBaseName)
-	}
-	if serviceIndexPrefix == "" {
-		serviceIndexPrefix = p.IndexPrefix.Apply(serviceIndexBaseName)
-	}
-
-	maxSpanAge := p.MaxSpanAge
-	// Setting the maxSpanAge to a large duration will ensure all spans in the "read" alias are accessible by queries (query window = [now - maxSpanAge, now]).
-	if p.UseReadWriteAliases {
-		maxSpanAge = dawnOfTimeSpanAge
-	}
-
-	var timeRangeFn indices.TimeRangeIndexFn
-	if p.SpanReadAlias != "" && p.ServiceReadAlias != "" {
-		// When using explicit aliases, return them directly without any date logic
-		timeRangeFn = func(indexPrefix string, _ string, _ time.Time, _ time.Time, _ time.Duration) []string {
-			return []string{indexPrefix}
-		}
-	} else {
-		timeRangeFn = indices.TimeRangeIndicesFn(p.UseReadWriteAliases, p.ReadAliasSuffix, p.RemoteReadClusters)
-	}
-
 	return &SpanReader{
-		client:                  p.Client,
-		maxSpanAge:              maxSpanAge,
-		serviceOperationStorage: NewServiceOperationStorage(p.Client, p.Logger, 0), // the decorator takes care of metrics
-		spanIndexPrefix:         spanIndexPrefix,
-		serviceIndexPrefix:      serviceIndexPrefix,
-		spanIndex:               p.SpanIndex,
-		serviceIndex:            p.ServiceIndex,
-		timeRangeIndices:        indices.LoggingTimeRangeIndexFn(p.Logger, timeRangeFn),
-		sourceFn:                getSourceFn(p.MaxDocCount),
+		searcher:                p.Searcher,
+		numericAttributes:       p.NumericAttributes,
+		maxSpanAge:              p.MaxSpanAge,
+		servicesMaxLookback:     p.ServicesMaxLookback,
+		maxTraceDuration:        p.MaxTraceDuration,
+		serviceOperationStorage: NewServiceOperationStorage(p.Searcher, p.Logger, 0), // read-only; the decorator takes care of metrics
+		spanRotation:            p.SpanRotation,
+		serviceRotation:         p.ServiceRotation,
 		maxDocCount:             p.MaxDocCount,
-		useReadWriteAliases:     p.UseReadWriteAliases,
+		spanSearchTieBreakByID:  p.SpanSearchTieBreakByID,
 		logger:                  p.Logger,
 		tracer:                  p.Tracer,
 		dotReplacer:             dbmodel.NewDotReplacer(p.TagDotReplacement),
 	}
 }
 
-type sourceFn func(query elastic.Query, nextTime uint64) *elastic.SearchSource
+// traceReadCursor is the search_after pagination cursor for the per-trace read:
+// the (startTime, spanID) pair of the last span of the previous page. spanID is
+// the tie-breaker startTime alone cannot provide — spans routinely share a
+// startTime (it has microsecond granularity, and SDKs that batch at millisecond
+// precision emit many spans at the same instant), and search_after resumes
+// strictly after the cursor, so paging on startTime alone silently drops every
+// span that shares the boundary timestamp. Elasticsearch/OpenSearch require a
+// unique tie-breaker field for a correct search_after; spanID is unique within a
+// trace and stored as a sortable keyword.
+type traceReadCursor struct {
+	startTime uint64
+	spanID    string
+}
 
-func getSourceFn(maxDocCount int) sourceFn {
-	return func(query elastic.Query, nextTime uint64) *elastic.SearchSource {
-		return elastic.NewSearchSource().
-			Query(query).
-			Size(maxDocCount).
-			Sort("startTime", true).
-			SearchAfter(nextTime)
+// buildTraceReadRequest builds the per-trace search body multiRead pages through:
+// the trace's query, ordered by (startTime, spanID) ascending, with track_total_hits
+// so the loop knows when a trace is fully fetched. The first page passes a nil
+// cursor and omits search_after — the startTime range filter already bounds the
+// lower end; follow-up pages pass the previous page's last (startTime, spanID) to
+// resume. See traceReadCursor for why the spanID tie-breaker is required.
+// The search returns at most size spans.
+func (*SpanReader) buildTraceReadRequest(q esquery.Query, size int, cursor *traceReadCursor) esclient.SearchRequest {
+	req := esclient.SearchRequest{
+		Query: q,
+		Size:  size,
+		Sort: []esclient.SortOrder{
+			{Field: startTimeField, Order: esquery.Ascending},
+			{Field: spanIDField, Order: esquery.Ascending},
+		},
+		TrackTotalHits: true,
+	}
+	if cursor != nil {
+		req.SearchAfter = []any{cursor.startTime, cursor.spanID}
+	}
+	return req
+}
+
+// GetTraces loads the traces of the given lookups and yields their spans in batches,
+// as multiRead does. See timeRangeDesign above for the time range of a lookup.
+func (s *SpanReader) GetTraces(ctx context.Context, lookups []TraceLookup) iter.Seq2[[]dbmodel.Span, error] {
+	return func(yield func([]dbmodel.Span, error) bool) {
+		ctx, span := s.tracer.Start(ctx, "GetTrace")
+		defer span.End()
+		s.multiRead(ctx, s.groupLookupsByTraceID(lookups, time.Now()))(yield)
 	}
 }
 
-// GetTraces takes a traceID and returns a Trace associated with that traceID
-func (s *SpanReader) GetTraces(ctx context.Context, query []dbmodel.TraceID) ([]dbmodel.Trace, error) {
-	ctx, span := s.tracer.Start(ctx, "GetTrace")
-	defer span.End()
-	currentTime := time.Now()
-	// TODO: use start time & end time in "query" struct
-	return s.multiRead(ctx, query, currentTime.Add(-s.maxSpanAge), currentTime)
+// groupLookupsByTraceID returns one traceTimeRanges for each trace ID. A caller that
+// knows a trace was active in several periods lists its ID once for each period. The
+// traceTimeRanges of the ID holds all of those time ranges, so that one search loads
+// the trace and it is yielded once. Time ranges that overlap are left as they are,
+// because the search returns a span once however many of its ranges the span starts in.
+func (s *SpanReader) groupLookupsByTraceID(lookups []TraceLookup, now time.Time) []traceTimeRanges {
+	groups := make([]traceTimeRanges, 0, len(lookups))
+	groupIndexByTraceID := make(map[dbmodel.TraceID]int, len(lookups))
+	for _, lookup := range lookups {
+		groupIndex, ok := groupIndexByTraceID[lookup.TraceID]
+		if !ok {
+			groupIndex = len(groups)
+			groupIndexByTraceID[lookup.TraceID] = groupIndex
+			groups = append(groups, traceTimeRanges{traceID: lookup.TraceID})
+		}
+		timeRange := lookup.TimeRange
+		if timeRange.Start.IsZero() {
+			timeRange.Start = now.Add(-s.maxSpanAge)
+		}
+		if timeRange.End.IsZero() {
+			timeRange.End = now
+		}
+		groups[groupIndex].timeRanges = append(groups[groupIndex].timeRanges, timeRange)
+	}
+	return groups
 }
 
-func (s *SpanReader) collectSpans(esSpansRaw []*elastic.SearchHit) ([]dbmodel.Span, error) {
+func (s *SpanReader) collectSpans(esSpansRaw []esclient.SearchHit) ([]dbmodel.Span, error) {
 	spans := make([]dbmodel.Span, len(esSpansRaw))
 
 	for i, esSpanRaw := range esSpansRaw {
@@ -213,7 +263,7 @@ func (s *SpanReader) collectSpans(esSpansRaw []*elastic.SearchHit) ([]dbmodel.Sp
 	return spans, nil
 }
 
-func (*SpanReader) unmarshalJSONSpan(esSpanRaw *elastic.SearchHit) (dbmodel.Span, error) {
+func (*SpanReader) unmarshalJSONSpan(esSpanRaw esclient.SearchHit) (dbmodel.Span, error) {
 	esSpanInByteArray := esSpanRaw.Source
 
 	var jsonSpan dbmodel.Span
@@ -231,13 +281,7 @@ func (s *SpanReader) GetServices(ctx context.Context) ([]string, error) {
 	ctx, span := s.tracer.Start(ctx, "GetService")
 	defer span.End()
 	currentTime := time.Now()
-	jaegerIndices := s.timeRangeIndices(
-		s.serviceIndexPrefix,
-		s.serviceIndex.DateLayout,
-		currentTime.Add(-s.maxSpanAge),
-		currentTime,
-		cfg.RolloverFrequencyAsNegativeDuration(s.serviceIndex.RolloverFrequency),
-	)
+	jaegerIndices := s.serviceRotation.ReadTargets(currentTime.Add(-s.servicesMaxLookback), currentTime)
 	return s.serviceOperationStorage.getServices(ctx, jaegerIndices, s.maxDocCount)
 }
 
@@ -249,13 +293,7 @@ func (s *SpanReader) GetOperations(
 	ctx, span := s.tracer.Start(ctx, "GetOperations")
 	defer span.End()
 	currentTime := time.Now()
-	jaegerIndices := s.timeRangeIndices(
-		s.serviceIndexPrefix,
-		s.serviceIndex.DateLayout,
-		currentTime.Add(-s.maxSpanAge),
-		currentTime,
-		cfg.RolloverFrequencyAsNegativeDuration(s.serviceIndex.RolloverFrequency),
-	)
+	jaegerIndices := s.serviceRotation.ReadTargets(currentTime.Add(-s.servicesMaxLookback), currentTime)
 	operations, err := s.serviceOperationStorage.getOperations(ctx, jaegerIndices, query.ServiceName, s.maxDocCount)
 	if err != nil {
 		return nil, err
@@ -272,28 +310,32 @@ func (s *SpanReader) GetOperations(
 	return result, err
 }
 
-func bucketToStringArray[T ~string](buckets []*elastic.AggregationBucketKeyItem) ([]T, error) {
-	stringSlice := make([]T, len(buckets))
-	for i, keyitem := range buckets {
-		str, ok := keyitem.Key.(string)
-		if !ok {
-			return nil, errors.New("non-string key found in aggregation")
+// FindTraces finds the traces that match the traceQuery and yields their spans in
+// batches, as multiRead does.
+func (s *SpanReader) FindTraces(ctx context.Context, traceQuery dbmodel.TraceQueryParameters) iter.Seq2[[]dbmodel.Span, error] {
+	return func(yield func([]dbmodel.Span, error) bool) {
+		ctx, span := s.tracer.Start(ctx, "FindTraces")
+		defer span.End()
+
+		uniqueTraceIDs, err := s.FindTraceIDs(ctx, traceQuery)
+		if err != nil {
+			yield(nil, err)
+			return
 		}
-		stringSlice[i] = T(str)
+		foundTraces := make([]traceTimeRanges, len(uniqueTraceIDs))
+		for i, traceID := range uniqueTraceIDs {
+			foundTraces[i] = traceTimeRanges{
+				traceID: traceID,
+				timeRanges: []TimeRange{
+					{
+						Start: traceQuery.StartTimeMin,
+						End:   traceQuery.StartTimeMax,
+					},
+				},
+			}
+		}
+		s.multiRead(ctx, foundTraces)(yield)
 	}
-	return stringSlice, nil
-}
-
-// FindTraces retrieves traces that match the traceQuery
-func (s *SpanReader) FindTraces(ctx context.Context, traceQuery dbmodel.TraceQueryParameters) ([]dbmodel.Trace, error) {
-	ctx, span := s.tracer.Start(ctx, "FindTraces")
-	defer span.End()
-
-	uniqueTraceIDs, err := s.FindTraceIDs(ctx, traceQuery)
-	if err != nil {
-		return nil, es.DetailedError(err)
-	}
-	return s.multiRead(ctx, uniqueTraceIDs, traceQuery.StartTimeMin, traceQuery.StartTimeMax)
 }
 
 // FindTraceIDs retrieves traces IDs that match the traceQuery
@@ -316,118 +358,11 @@ func (s *SpanReader) FindTraceIDs(ctx context.Context, traceQuery dbmodel.TraceQ
 	return esTraceIDs, nil
 }
 
-func (s *SpanReader) multiRead(ctx context.Context, traceIDs []dbmodel.TraceID, startTime, endTime time.Time) ([]dbmodel.Trace, error) {
-	ctx, childSpan := s.tracer.Start(ctx, "multiRead")
-	defer childSpan.End()
-
-	if childSpan.IsRecording() {
-		tracesIDs := make([]string, len(traceIDs))
-		for i, traceID := range traceIDs {
-			tracesIDs[i] = string(traceID)
-		}
-		childSpan.SetAttributes(attribute.Key("trace_ids").StringSlice(tracesIDs))
-	}
-
-	traces := make([]dbmodel.Trace, 0, len(traceIDs))
-
-	if len(traceIDs) == 0 {
-		return traces, nil
-	}
-
-	// Add an hour in both directions so that traces that straddle two indexes are retrieved.
-	// i.e starts in one and ends in another.
-	idxList := s.timeRangeIndices(
-		s.spanIndexPrefix,
-		s.spanIndex.DateLayout,
-		startTime.Add(-time.Hour),
-		endTime.Add(time.Hour),
-		cfg.RolloverFrequencyAsNegativeDuration(s.spanIndex.RolloverFrequency),
-	)
-	nextTime := model.TimeAsEpochMicroseconds(startTime.Add(-time.Hour))
-	searchAfterTime := make(map[dbmodel.TraceID]uint64)
-	totalDocumentsFetched := make(map[dbmodel.TraceID]int)
-	tracesMap := make(map[dbmodel.TraceID]*dbmodel.Trace)
-	for len(traceIDs) != 0 {
-		searchRequests := make([]*elastic.SearchRequest, len(traceIDs))
-		for i, traceID := range traceIDs {
-			traceQuery := buildTraceByIDQuery(traceID)
-			query := elastic.NewBoolQuery().
-				Must(traceQuery)
-			if s.useReadWriteAliases {
-				startTimeRangeQuery := s.buildStartTimeQuery(startTime.Add(-time.Hour*24), endTime.Add(time.Hour*24))
-				query = query.Must(startTimeRangeQuery)
-			}
-
-			if val, ok := searchAfterTime[traceID]; ok {
-				nextTime = val
-			}
-
-			s := s.sourceFn(query, nextTime).
-				TrackTotalHits(true)
-			searchRequests[i] = elastic.NewSearchRequest().
-				IgnoreUnavailable(true).
-				Source(s)
-		}
-		// set traceIDs to empty
-		traceIDs = nil
-		results, err := s.client().MultiSearch().Add(searchRequests...).Index(idxList...).Do(ctx)
-		if err != nil {
-			err = es.DetailedError(err)
-			logErrorToSpan(childSpan, err)
-			return nil, err
-		}
-
-		if len(results.Responses) == 0 {
-			break
-		}
-
-		for _, result := range results.Responses {
-			if result.Hits == nil || len(result.Hits.Hits) == 0 {
-				continue
-			}
-			spans, err := s.collectSpans(result.Hits.Hits)
-			if err != nil {
-				err = es.DetailedError(err)
-				logErrorToSpan(childSpan, err)
-				return nil, err
-			}
-			lastSpan := spans[len(spans)-1]
-
-			if traceSpan, ok := tracesMap[lastSpan.TraceID]; ok {
-				traceSpan.Spans = append(traceSpan.Spans, spans...)
-			} else {
-				traces = append(traces, dbmodel.Trace{Spans: spans})
-				tracesMap[lastSpan.TraceID] = &traces[len(traces)-1]
-			}
-
-			totalDocumentsFetched[lastSpan.TraceID] += len(result.Hits.Hits)
-			if totalDocumentsFetched[lastSpan.TraceID] < int(result.TotalHits()) {
-				traceIDs = append(traceIDs, lastSpan.TraceID)
-				searchAfterTime[lastSpan.TraceID] = lastSpan.StartTime
-			}
-		}
-	}
-	return traces, nil
-}
-
-func buildTraceByIDQuery(traceID dbmodel.TraceID) elastic.Query {
-	traceIDStr := string(traceID)
-	if traceIDStr[0] != '0' || disableLegacyIDs.IsEnabled() {
-		return elastic.NewTermQuery(traceIDField, traceIDStr)
-	}
-	// https://github.com/jaegertracing/jaeger/pull/1956 added leading zeros to IDs
-	// So we need to also read IDs without leading zeros for compatibility with previously saved data.
-	legacyTraceID := strings.TrimLeft(traceIDStr, "0")
-	return elastic.NewBoolQuery().Should(
-		elastic.NewTermQuery(traceIDField, traceIDStr).Boost(2),
-		elastic.NewTermQuery(traceIDField, legacyTraceID),
-	)
+func buildTraceByIDQuery(traceID dbmodel.TraceID) esquery.Query {
+	return esquery.NewTermQuery(traceIDField, string(traceID))
 }
 
 func validateQuery(p dbmodel.TraceQueryParameters) error {
-	if p.ServiceName == "" && len(p.Tags) > 0 {
-		return ErrServiceNameNotSet
-	}
 	if p.StartTimeMin.IsZero() || p.StartTimeMax.IsZero() {
 		return ErrStartAndEndTimeNotSet
 	}
@@ -497,24 +432,20 @@ func (s *SpanReader) findTraceIDsFromQuery(ctx context.Context, traceQuery dbmod
 	//      "aggs": { "traceIDs" : { "terms" : {"size": 100,"field": "traceID" }}}
 	//  }
 	aggregation := s.buildTraceIDAggregation(traceQuery.SearchDepth)
-	boolQuery := s.buildFindTraceIDsQuery(traceQuery)
-	jaegerIndices := s.timeRangeIndices(
-		s.spanIndexPrefix,
-		s.spanIndex.DateLayout,
-		traceQuery.StartTimeMin,
-		traceQuery.StartTimeMax,
-		cfg.RolloverFrequencyAsNegativeDuration(s.spanIndex.RolloverFrequency),
-	)
-
-	searchService := s.client().Search(jaegerIndices...).
-		Size(0). // set to 0 because we don't want actual documents.
-		Aggregation(traceIDAggregation, aggregation).
-		IgnoreUnavailable(true).
-		Query(boolQuery)
-
-	searchResult, err := searchService.Do(ctx)
+	boolQuery, err := s.buildFindTraceIDsQuery(traceQuery)
 	if err != nil {
-		err = es.DetailedError(err)
+		return nil, err
+	}
+	jaegerIndices := s.spanRotation.ReadTargets(traceQuery.StartTimeMin, traceQuery.StartTimeMax)
+
+	searchResult, err := s.searcher.Search(ctx, jaegerIndices, esclient.SearchRequest{
+		Size:  0, // set to 0 because we don't want actual documents.
+		Query: boolQuery,
+		Aggregations: map[string]esquery.Aggregation{
+			traceIDAggregation: aggregation,
+		},
+	})
+	if err != nil {
 		s.logger.Info("es search services failed", zap.Any("traceQuery", traceQuery), zap.Error(err))
 		return nil, fmt.Errorf("search services failed: %w", err)
 	}
@@ -526,25 +457,26 @@ func (s *SpanReader) findTraceIDsFromQuery(ctx context.Context, traceQuery dbmod
 		return nil, ErrUnableToFindTraceIDAggregation
 	}
 
-	traceIDBuckets := bucket.Buckets
-	return bucketToStringArray[dbmodel.TraceID](traceIDBuckets)
+	traceIDs := make([]dbmodel.TraceID, len(bucket.Buckets))
+	for i, b := range bucket.Buckets {
+		traceIDs[i] = dbmodel.TraceID(b.Key)
+	}
+	return traceIDs, nil
 }
 
-func (s *SpanReader) buildTraceIDAggregation(numOfTraces int) elastic.Aggregation {
-	return elastic.NewTermsAggregation().
-		Size(numOfTraces).
-		Field(traceIDField).
-		Order(startTimeField, false).
+func (s *SpanReader) buildTraceIDAggregation(numOfTraces uint32) esquery.Aggregation {
+	return esquery.NewTermsAggregation(traceIDField).
+		Size(uint64(numOfTraces)).
+		Order(startTimeField, esquery.Descending).
 		SubAggregation(startTimeField, s.buildTraceIDSubAggregation())
 }
 
-func (*SpanReader) buildTraceIDSubAggregation() elastic.Aggregation {
-	return elastic.NewMaxAggregation().
-		Field(startTimeField)
+func (*SpanReader) buildTraceIDSubAggregation() esquery.Aggregation {
+	return esquery.NewMaxAggregation(startTimeField)
 }
 
-func (s *SpanReader) buildFindTraceIDsQuery(traceQuery dbmodel.TraceQueryParameters) elastic.Query {
-	boolQuery := elastic.NewBoolQuery()
+func (s *SpanReader) buildFindTraceIDsQuery(traceQuery dbmodel.TraceQueryParameters) (esquery.Query, error) {
+	boolQuery := esquery.NewBoolQuery()
 
 	// add duration query
 	if traceQuery.DurationMax != 0 || traceQuery.DurationMin != 0 {
@@ -569,22 +501,47 @@ func (s *SpanReader) buildFindTraceIDsQuery(traceQuery dbmodel.TraceQueryParamet
 	}
 
 	for k, v := range traceQuery.Tags {
+		// The error tag is only written for error spans (error=true; see
+		// getTagFromStatusCode in to_dbmodel.go). A non-error span carries no error
+		// tag at all, so a literal error=false tag match returns nothing. Treat
+		// error=false as the complement of error=true — every non-error span — by
+		// excluding error=true instead, mirroring the in-memory store (#9096).
+		if k == errorTag {
+			if isError, parseErr := strconv.ParseBool(v); parseErr == nil {
+				if isError {
+					boolQuery.Must(s.buildTagQuery(errorTag, "true"))
+				} else {
+					boolQuery.MustNot(s.buildTagQuery(errorTag, "true"))
+				}
+				continue
+			}
+		}
 		tagQuery := s.buildTagQuery(k, v)
 		boolQuery.Must(tagQuery)
 	}
-	return boolQuery
-}
 
-func (*SpanReader) buildDurationQuery(durationMin time.Duration, durationMax time.Duration) elastic.Query {
-	minDurationMicros := model.DurationAsMicroseconds(durationMin)
-	maxDurationMicros := defaultMaxDuration
-	if durationMax != 0 {
-		maxDurationMicros = model.DurationAsMicroseconds(durationMax)
+	// The structured filter carries the same kinds of predicate as the fields above and the
+	// query service keeps the two mutually exclusive, so at most one of them contributes
+	// clauses to this query.
+	if traceQuery.Filter != nil {
+		filterQuery, err := s.buildFilterQuery(traceQuery.Filter)
+		if err != nil {
+			return nil, err
+		}
+		boolQuery.Must(filterQuery)
 	}
-	return esquery.NewRangeQuery(durationField).Gte(minDurationMicros).Lte(maxDurationMicros)
+	return boolQuery, nil
 }
 
-func (*SpanReader) buildStartTimeQuery(startTimeMin time.Time, startTimeMax time.Time) elastic.Query {
+func (*SpanReader) buildDurationQuery(durationMin time.Duration, durationMax time.Duration) esquery.Query {
+	query := esquery.NewRangeQuery(durationField).Gte(model.DurationAsMicroseconds(durationMin))
+	if durationMax != 0 {
+		query.Lte(model.DurationAsMicroseconds(durationMax))
+	}
+	return query
+}
+
+func (*SpanReader) buildStartTimeQuery(startTimeMin time.Time, startTimeMax time.Time) esquery.Query {
 	minStartTimeMicros := model.TimeAsEpochMicroseconds(startTimeMin)
 	maxStartTimeMicros := model.TimeAsEpochMicroseconds(startTimeMax)
 	// startTimeMillisField is date field in ES mapping.
@@ -593,17 +550,17 @@ func (*SpanReader) buildStartTimeQuery(startTimeMin time.Time, startTimeMax time
 	return esquery.NewRangeQuery(startTimeMillisField).Gte(minStartTimeMicros / 1000).Lte(maxStartTimeMicros / 1000)
 }
 
-func (*SpanReader) buildServiceNameQuery(serviceName string) elastic.Query {
-	return elastic.NewMatchQuery(serviceNameField, serviceName)
+func (*SpanReader) buildServiceNameQuery(serviceName string) esquery.Query {
+	return esquery.NewMatchQuery(serviceNameField, serviceName)
 }
 
-func (*SpanReader) buildOperationNameQuery(operationName string) elastic.Query {
-	return elastic.NewMatchQuery(operationNameField, operationName)
+func (*SpanReader) buildOperationNameQuery(operationName string) esquery.Query {
+	return esquery.NewMatchQuery(operationNameField, operationName)
 }
 
-func (s *SpanReader) buildTagQuery(k string, v string) elastic.Query {
+func (s *SpanReader) buildTagQuery(k string, v string) esquery.Query {
 	objectTagListLen := len(objectTagFieldList)
-	queries := make([]elastic.Query, len(nestedTagFieldList)+objectTagListLen)
+	queries := make([]esquery.Query, len(nestedTagFieldList)+objectTagListLen)
 	kd := s.dotReplacer.ReplaceDot(k)
 	for i := range objectTagFieldList {
 		queries[i] = s.buildObjectQuery(objectTagFieldList[i], kd, v)
@@ -613,22 +570,22 @@ func (s *SpanReader) buildTagQuery(k string, v string) elastic.Query {
 	}
 
 	// but configuration can change over time
-	return elastic.NewBoolQuery().Should(queries...)
+	return esquery.NewBoolQuery().Should(queries...)
 }
 
-func (*SpanReader) buildNestedQuery(field string, k string, v string) elastic.Query {
+func (*SpanReader) buildNestedQuery(field string, k string, v string) esquery.Query {
 	keyField := fmt.Sprintf("%s.%s", field, tagKeyField)
 	valueField := fmt.Sprintf("%s.%s", field, tagValueField)
-	keyQuery := elastic.NewMatchQuery(keyField, k)
-	valueQuery := elastic.NewRegexpQuery(valueField, v)
-	tagBoolQuery := elastic.NewBoolQuery().Must(keyQuery, valueQuery)
-	return elastic.NewNestedQuery(field, tagBoolQuery)
+	keyQuery := esquery.NewMatchQuery(keyField, k)
+	valueQuery := esquery.NewRegexpQuery(valueField, v).Flags("NONE")
+	tagBoolQuery := esquery.NewBoolQuery().Must(keyQuery, valueQuery)
+	return esquery.NewNestedQuery(field, tagBoolQuery)
 }
 
-func (*SpanReader) buildObjectQuery(field string, k string, v string) elastic.Query {
+func (*SpanReader) buildObjectQuery(field string, k string, v string) esquery.Query {
 	keyField := fmt.Sprintf("%s.%s", field, k)
-	keyQuery := elastic.NewRegexpQuery(keyField, v)
-	return elastic.NewBoolQuery().Must(keyQuery)
+	keyQuery := esquery.NewRegexpQuery(keyField, v).Flags("NONE")
+	return esquery.NewBoolQuery().Must(keyQuery)
 }
 
 func (s *SpanReader) mergeAllNestedAndElevatedTagsOfSpan(span *dbmodel.Span) {

@@ -9,18 +9,33 @@ import (
 	"strings"
 
 	"github.com/asaskevich/govalidator"
-	"go.opentelemetry.io/collector/confmap/xconfmap"
+	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/confmap"
 
 	queryapp "github.com/jaegertracing/jaeger/cmd/jaeger/internal/extension/jaegerquery/internal"
+	"github.com/jaegertracing/jaeger/internal/tenancy"
 )
 
-var _ xconfmap.Validator = (*Config)(nil)
+var _ confmap.Validator = (*Config)(nil)
 
 // Config represents the configuration for jaeger-query,
 type Config struct {
 	queryapp.QueryOptions `mapstructure:",squash"`
 	// Storage holds configuration related to the various data stores that are to be queried.
 	Storage Storage `mapstructure:"storage"`
+	// StorageExtensionID is the ID of the jaeger_storage extension that declares
+	// the storages named in Storage (see jaegerstorage.GetExtension).
+	StorageExtensionID component.ID `mapstructure:"storage_extension"`
+	// QueryInterceptors lists extension IDs that implement
+	// queryinterceptor.Interceptor. jaeger-query resolves them from the
+	// collector host and applies them, in order, around every trace query:
+	// OnTraceQuery before the search executes, OnTraceResult on the returned traces.
+	// Empty by default, in which case the read path is unchanged.
+	//
+	// These IDs are also reported from Dependencies(), so the collector starts
+	// each listed extension before jaeger-query — guaranteeing it is initialized
+	// by the time its hooks are invoked.
+	QueryInterceptors []component.ID `mapstructure:"query_interceptors"`
 }
 
 type Storage struct {
@@ -49,6 +64,9 @@ func (cfg *Config) Validate() error {
 			return fmt.Errorf("invalid base_path %q: must not contain dot segments, path traversal, or duplicate slashes (normalized: %q)", bp, clean)
 		}
 		cfg.BasePath = clean
+	}
+	if err := tenancy.ValidateLegacyOptions(cfg.TenancyLegacy); err != nil {
+		return err
 	}
 	_, err := govalidator.ValidateStruct(cfg)
 	return err

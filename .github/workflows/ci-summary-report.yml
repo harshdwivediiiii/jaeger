@@ -12,17 +12,20 @@
 name: CI Summary Report
 on:
   workflow_call:
+# Scorecard Token-Permissions: keep actions: write on the job that saves cache.
 permissions:
   contents: read
-  actions: write  # required for actions/cache save and gh run download
 
 jobs:
   summary-report:
     name: Summary Report
+    permissions:
+      contents: read
+      actions: write  # required for actions/cache save and gh run download
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           ref: ${{ github.sha }}
 
@@ -36,7 +39,8 @@ jobs:
             --repo "${{ github.repository }}" --dir .artifacts
 
       - name: Install dependencies
-        run: python3 -m pip install prometheus-client
+        run: |
+          python3 -m pip install --require-hashes --no-deps --only-binary :all: -r .github/requirements/ci-requirements.txt
 
       - name: Compare metrics and generate summary
         id: compare-metrics
@@ -48,11 +52,15 @@ jobs:
 
       - name: Set up Go for coverage tools
         uses: ./.github/actions/setup-go
-        with:
-          go-version: 1.26.x
 
       - name: Install coverage tools
         run: make install-coverage-tools
+
+      # Fails the run when Codecov's after_n_builds threshold is no longer
+      # reachable, so that a stalled merge queue surfaces as a failing check here
+      # rather than as codecov/patch and codecov/project never being posted.
+      - name: Check coverage uploads against the Codecov threshold
+        run: python3 scripts/e2e/check_coverage_uploads.py .artifacts
 
       - name: Merge coverage profiles
         id: merge-coverage
@@ -151,9 +159,9 @@ jobs:
       # All display text is constructed from this structured data by trusted publish-
       # workflow code running in the base repository context.
       #
-      # head_sha comes from GitHub's own event context (not from test output), so it
-      # is a trusted value.  The publish workflow validates it as a 40-char hex SHA
-      # before use and passes it only to GitHub API calls, never into display strings.
+      # The artifact does not name a PR or commit. On a fork PR this job runs the
+      # fork's code, so anything it writes is attacker-controlled; the publish
+      # workflow takes the PR and commit from the workflow_run event instead.
       #
       # metrics_snapshots is an array of per-snapshot change data (metric names and
       # counts) produced by metrics_summary.sh.  The publish workflow validates every
@@ -161,13 +169,6 @@ jobs:
       - name: Save conclusions for publish workflow
         if: always()
         env:
-          PR_NUMBER:              ${{ github.event.pull_request.number }}
-          # Use the PR branch-tip SHA when available (pull_request event); fall
-          # back to github.sha for push/merge_group events where it is the real
-          # commit.  github.event.pull_request.head.sha is reliable here because
-          # this workflow runs inside the CI Orchestrator, which is triggered
-          # directly by the pull_request event (not via workflow_run).
-          HEAD_SHA:               ${{ github.event.pull_request.head.sha || github.sha }}
           METRICS_CONCLUSION:     ${{ steps.compare-metrics.outputs.CONCLUSION }}
           METRICS_TOTAL:          ${{ steps.compare-metrics.outputs.TOTAL_CHANGES }}
           METRICS_INFRA_ERRORS:   ${{ steps.compare-metrics.outputs.INFRA_ERRORS }}
@@ -222,14 +223,7 @@ jobs:
           except (FileNotFoundError, json.JSONDecodeError, ValueError):
               pass
 
-          pr_number_env = os.environ.get('PR_NUMBER')
-          pr_number = int(pr_number_env) if pr_number_env else None
-
-          head_sha = os.environ.get('HEAD_SHA') or None
-
           data = {
-              'pr_number':               pr_number,
-              'head_sha':                head_sha,
               'metrics_conclusion':      metrics_conclusion,
               'metrics_total_changes':   metrics_total,
               'metrics_has_infra_errors': has_infra_errors,

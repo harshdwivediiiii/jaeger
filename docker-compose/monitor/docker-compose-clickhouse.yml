@@ -3,7 +3,7 @@
 
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:25.12.11@sha256:8a790dd3468db22b1d4e7b18a176f378ff5ff6053b9c48dd4ea1fa71a24c5ba6
+    image: clickhouse/clickhouse-server:26.8.52@sha256:5304fbd26be42d54d18413cb4f15c30c11cbd5e400e9ecb26f8f3c68502a855a
     networks:
       - backend
     environment:
@@ -27,7 +27,7 @@ services:
     volumes:
       - "./jaeger-ui.json:/etc/jaeger/jaeger-ui.json"
       - "../../cmd/jaeger/config-spm-clickhouse.yaml:/etc/jaeger/config.yml"
-    command: ["--config", "/etc/jaeger/config.yml", "--feature-gates=storage.clickhouse"]
+    command: ["--config", "/etc/jaeger/config.yml"]
     ports:
       - "16686:16686"
       - "8888:8888"

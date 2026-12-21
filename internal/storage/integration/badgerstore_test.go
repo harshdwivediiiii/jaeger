@@ -41,6 +41,9 @@ func (s *BadgerIntegrationStorage) initialize(t *testing.T) {
 	s.TraceReader, err = s.factory.CreateTraceReader()
 	require.NoError(t, err)
 
+	s.DependencyReader, err = s.factory.CreateDependencyReader()
+	require.NoError(t, err)
+
 	s.SamplingStore, err = s.factory.CreateSamplingStore(0)
 	require.NoError(t, err)
 }
@@ -50,7 +53,7 @@ func (s *BadgerIntegrationStorage) cleanUp(t *testing.T) {
 }
 
 func TestBadgerStorage(t *testing.T) {
-	SkipUnlessEnv(t, "badger")
+	SkipUnlessEnv(t, StorageBadger)
 	t.Cleanup(func() {
 		testutils.VerifyGoLeaksOnce(t)
 	})
