@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 service:
-  extensions: [jaeger_storage, jaeger_query]
+  extensions: [jaeger_storage, jaeger_query, healthcheckv2]
   pipelines:
     traces:
       receivers: [otlp]
@@ -28,6 +28,9 @@ service:
       level: DEBUG
 
 extensions:
+  healthcheckv2:
+    use_v2: true
+    http:
   jaeger_query:
     storage:
       traces: some_storage

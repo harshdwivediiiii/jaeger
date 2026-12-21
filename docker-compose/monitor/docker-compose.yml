@@ -21,16 +21,12 @@ services:
       - "8889:8889"
       - "4317:4317"
       - "4318:4318"
-    restart: on-failure
     healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://localhost:16686/ || exit 1"]
-      interval: 10s
-      timeout: 5s
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:13133/status || exit 1"]
+      interval: 5s
+      timeout: 3s
       retries: 12
-      start_period: 20s
-    depends_on:
-      prometheus:
-        condition: service_healthy
+      start_period: 10s
 
   microsim:
     networks:
@@ -42,7 +38,6 @@ services:
     depends_on:
       jaeger:
         condition: service_healthy
-    restart: on-failure
 
   prometheus:
     networks:
@@ -52,13 +47,6 @@ services:
       - "./prometheus.yml:/etc/prometheus/prometheus.yml"
     ports:
       - "9090:9090"
-    restart: on-failure
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://localhost:9090/-/ready || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 10s
 
   grafana:
     networks:
@@ -72,16 +60,8 @@ services:
       - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
     ports:
       - "3000:3000"
-    restart: on-failure
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:3000/api/health || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 20s
     depends_on:
-      prometheus:
-        condition: service_healthy
+      - prometheus
 
 networks:
   backend:
